@@ -1,0 +1,17 @@
+#!/bin/bash
+# pam_exec helper for /etc/pam.d/gdm-password: succeed only if $PAM_USER
+# already has an open graphical session, i.e. GDM is UNLOCKING the screen.
+# At the first login after boot (no session yet) it fails, so Howdy is skipped
+# and the password is asked, which also unlocks the GNOME keyring.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+u=${PAM_USER:-}
+[[ -n $u && $u != root ]] || exit 1
+for s in $(loginctl show-user "$u" -p Sessions --value 2>/dev/null); do
+	t=$(loginctl show-session "$s" -p Type --value 2>/dev/null)
+	st=$(loginctl show-session "$s" -p State --value 2>/dev/null)
+	cls=$(loginctl show-session "$s" -p Class --value 2>/dev/null)
+	if [[ $cls == user && ( $t == wayland || $t == x11 ) && $st != closing ]]; then
+		exit 0
+	fi
+done
+exit 1

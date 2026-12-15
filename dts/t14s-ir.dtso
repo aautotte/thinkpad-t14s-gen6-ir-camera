@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ThinkPad T14s Gen 6 (X1E78100): IR sensor ST VD55G0 overlay.
+ * Built for Ubuntu kernel 7.0.0-48-generic camss/csiphy bindings.
+ *
+ * Sources (see ../FINDINGS.md):
+ *  - AeoB CAMI_RES_QRD: LDO3_M 1.8V, LDO1_M, LDO5_M 2.8V, MCLK0 24 MHz, GPIO109 reset
+ *  - AeoB SCFG_AUX_QRD: st_vd55g0 @ 0x10
+ *  - AeoB C1PD: csiphy0 (+ csiphy4 = RGB), rails L1C 1.2V / L2C 0.88V
+ *  - Linaro pm8010 patch: l1m/l3m/l5m = IR sensor
+ * No regulator voltage is defined or changed here: existing nodes are only referenced.
+ *
+ * CCI_BUS must be defined at preprocessing time (confirmed: cci0_i2c0).
+ * LED_GPIO (optional, 0..3): sensor GPIO used as IR illuminator strobe.
+ * PMIC_FLASH (optional): enable the PM8550 flash LED controller (SID 1, 0xee00),
+ *   one LED node per channel 1..4 so each can be torch-tested on its own.
+ *   Windows qccamflash_ext8380.inf (FLSH, QCOM0C27): IrLedCurrentMilliampere = 700.
+ *   Torch cap here: 100 mA per channel, no flash mode (well below Windows' value).
+ * IR_AUTO (optional): IR emitter = PM8550 flash ch1 + ch4 (found 2026-12-14),
+ *   one LED node, 80 mA total = 40 mA per channel (hardware torch clamp too),
+ *   driven by the vd55g0 driver's "vd55g0-stream" LED trigger (on while streaming).
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/clock/qcom,x1e80100-camcc.h>
+
+#ifndef CCI_BUS
+#error "define CCI_BUS"
+#endif
+
+&tlmm {
+	cam_ir_default: cam-ir-default-state {
+		reset-n-pins {
+			pins = "gpio109";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		mclk-pins {
+			pins = "gpio96";
+			function = "cam_mclk";
+			drive-strength = <16>;
+			bias-disable;
+		};
+	};
+};
+
+#ifdef CCI_ENABLE_CCI0
+&cci0 {
+	status = "okay";
+};
+#endif
+
+&CCI_BUS {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	camera@10 {
+		compatible = "st,vd55g0";
+		reg = <0x10>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_ir_default>;
+
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+
+		/* Rails as defined by the stock DTB (pm8010, Linaro patch) */
+		VCORE-supply = <&vreg_l1m_1p2>;
+		VDDIO-supply = <&vreg_l3m_1p8>;
+		VANA-supply = <&vreg_l5m_2p8>;
+
+		orientation = <0>; /* front */
+
+#ifdef LED_GPIO
+		/* sensor GPIO driving the IR illuminator (strobe), 0..3 */
+		st,leds = <LED_GPIO>;
+#endif
+
+		port {
+			vd55g0_ep: endpoint {
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <402000000>;
+				remote-endpoint = <&camss_csiphy0_inep0>;
+			};
+		};
+	};
+};
+
+&csiphy0 {
+	/* same rails as csiphy4 in the stock DTB; confirmed for csiphy0 by AeoB C1PD */
+	vdda-0p8-supply = <&vreg_l2c_0p8>;
+	vdda-1p2-supply = <&vreg_l1c_1p2>;
+	status = "okay";
+};
+
+&camss_csiphy0_inep0 {
+	clock-lanes = <7>;
+	data-lanes = <0>;
+	remote-endpoint = <&vd55g0_ep>;
+};
+
+#ifdef PMIC_FLASH
+&pm8550_flash {
+	status = "okay";
+
+	led-0 {
+		label = "t14s-flash-ch1";
+		led-sources = <1>;
+		led-max-microamp = <100000>;
+	};
+
+	led-1 {
+		label = "t14s-flash-ch2";
+		led-sources = <2>;
+		led-max-microamp = <100000>;
+	};
+
+	led-2 {
+		label = "t14s-flash-ch3";
+		led-sources = <3>;
+		led-max-microamp = <100000>;
+	};
+
+	led-3 {
+		label = "t14s-flash-ch4";
+		led-sources = <4>;
+		led-max-microamp = <100000>;
+	};
+};
+#endif
+
+#ifdef IR_AUTO
+&pm8550_flash {
+	status = "okay";
+
+	led-0 {
+		label = "t14s-ir-emitter";
+		led-sources = <1>, <4>;
+		led-max-microamp = <80000>;	/* split over 2 channels: 40 mA each */
+		linux,default-trigger = "vd55g0-stream";
+	};
+};
+#endif

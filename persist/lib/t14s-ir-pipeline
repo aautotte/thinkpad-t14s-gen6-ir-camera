@@ -1,0 +1,30 @@
+#!/bin/bash
+# Configure the IR media pipeline. Run by udev when msm_vfe1_video0 appears and
+# by pam_exec before Howdy (libcamera resets all links whenever it configures
+# the RGB camera). Safe to run at any time:
+#   vd55g0 -> msm_csiphy0 -> msm_csid1 -> msm_vfe1_rdi0 -> msm_vfe1_video0
+# csid1/vfe1 are dedicated to IR: libcamera uses csid0/vfe0_rdi0 for the RGB camera.
+# Format Y8 (GREY) 640x600. media-ctl -l: one link per call (reliability).
+set -uo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+FMT="fmt:Y8_1X8/640x600 field:none"
+err() { logger -t t14s-ir-pipeline "$*"; echo "$*" >&2; exit 1; }
+
+M=
+for m in /dev/media*; do
+	media-ctl -d "$m" -p 2>/dev/null | grep -q 'entity [0-9]*: vd55g0 ' && { M=$m; break; }
+done
+[[ -n $M ]] || err "vd55g0 entity not found"
+SENSOR=$(media-ctl -d "$M" -p | sed -n 's/^- entity [0-9]*: \(vd55g0 [0-9-]*\) .*/\1/p')
+SUBDEV=$(media-ctl -d "$M" -e "$SENSOR")
+VIDEO=$(media-ctl -d "$M" -e msm_vfe1_video0)
+
+media-ctl -d "$M" -l '"msm_csiphy0":1 -> "msm_csid1":0 [1]' || err "link csiphy0->csid1"
+media-ctl -d "$M" -l '"msm_csid1":1 -> "msm_vfe1_rdi0":0 [1]' || err "link csid1->vfe1_rdi0"
+for e in "\"$SENSOR\":0" '"msm_csiphy0":0' '"msm_csiphy0":1' '"msm_csid1":0' \
+         '"msm_csid1":1' '"msm_vfe1_rdi0":0' '"msm_vfe1_rdi0":1'; do
+	media-ctl -d "$M" -V "$e [$FMT]" || err "format $e"
+done
+v4l2-ctl -d "$SUBDEV" -c led_mode=0 2>/dev/null   # sensor strobe unused
+v4l2-ctl -d "$VIDEO" --set-fmt-video=width=640,height=600,pixelformat=GREY || err "video format"
+logger -t t14s-ir-pipeline "configured $M -> $VIDEO"

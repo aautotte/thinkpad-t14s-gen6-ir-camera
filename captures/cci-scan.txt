@@ -1,0 +1,27 @@
+# 2026-12-14T00:03:36-05:00  bus=i2c-0  sensor=active
+# vreg_l1m_1p2 enabled
+# vreg_l3m_1p8 enabled
+# vreg_l5m_2p8 enabled
+## adapter functionality
+Functionalities implemented by /dev/i2c-0:
+I2C                              yes
+SMBus Quick Command              yes
+SMBus Send Byte                  yes
+SMBus Receive Byte               yes
+SMBus Write Byte                 yes
+SMBus Read Byte                  yes
+SMBus Write Word                 yes
+SMBus Read Word                  yes
+SMBus Process Call               yes
+SMBus Block Write                yes
+SMBus Block Read                 no
+SMBus Block Process Call         no
+SMBus PEC                        yes
+I2C Block Write                  yes
+I2C Block Read                   yes
+SMBus Host Notify                no
+10-bit addressing                no
+Target mode                      no
+## control: real read-byte at 0x10 (VD55G0): a value = bus probing works
+0x00
+# stream still running: yes

@@ -1,0 +1,73 @@
+#! /bin/sh
+# T14s Gen 6 IR camera boot entries (generated; the stock Ubuntu entries are untouched).
+# For each kernel with a complete IR set in /boot/t14s-ir/<ver>/ (inner kernel,
+# IR DTB, initrd, vd55g0 DKMS module) an entry is generated. The newest gets the
+# fixed id "t14s-ir-latest" (GRUB_DEFAULT, see /etc/default/grub.d/t14s-ir.cfg);
+# older ones go in a submenu. The inner kernel is used because the stubble
+# wrapper of /boot/vmlinuz-<ver> overrides GRUB's devicetree with its .dtbauto.
+set -e
+prefix="/usr"
+exec_prefix="/usr"
+datarootdir="/usr/share"
+. "$datarootdir/grub/grub-mkconfig_lib"
+
+DIR=${T14S_IR_DIR:-/boot/t14s-ir}
+MODDIR=${T14S_IR_MODDIR:-/lib/modules}
+[ -d "$DIR" ] || exit 0
+
+complete() {
+	[ -f "$DIR/$1/vmlinuz.linux" ] && [ -f "$DIR/$1/t14s-ir.dtb" ] &&
+	[ -f "/boot/initrd.img-$1" ] &&
+	ls "$MODDIR/$1"/updates/dkms/vd55g0.ko* >/dev/null 2>&1
+}
+
+versions=""
+for d in "$DIR"/*/; do
+	v=$(basename "$d")
+	if complete "$v"; then
+		versions="$versions $v"
+	else
+		gettext_printf "T14s IR: incomplete set for %s, skipped\n" "$v" >&2
+	fi
+done
+versions=$(echo $versions | tr ' ' '\n' | version_sort -r)
+[ -n "$versions" ] || exit 0
+
+if [ -z "${GRUB_DEVICE_UUID}" ] || [ "x${GRUB_DISABLE_LINUX_UUID}" = "xtrue" ]; then
+	root_arg="root=${GRUB_DEVICE}"
+else
+	root_arg="root=UUID=${GRUB_DEVICE_UUID}"
+fi
+args="${root_arg} ro ${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT}"
+boot_access=$(prepare_grub_to_access_device "${GRUB_DEVICE_BOOT}" | sed 's/^/\t/')
+
+entry() { # <version> <id> <indent>
+	kern=$(make_system_path_relative_to_its_root "$DIR/$1/vmlinuz.linux")
+	dtb=$(make_system_path_relative_to_its_root "$DIR/$1/t14s-ir.dtb")
+	initrd=$(make_system_path_relative_to_its_root "/boot/initrd.img-$1")
+	gettext_printf "Found T14s IR boot set: %s\n" "$1" >&2
+	sed "s/^/$3/" <<EOT
+menuentry 'Ubuntu (camera IR) - $1' --class ubuntu --class gnu-linux --id $2 {
+	load_video
+	insmod gzio
+$boot_access
+	echo 'Loading Linux $1 (T14s IR) ...'
+	linux	$kern $args
+	initrd	$initrd
+	devicetree	$dtb
+}
+EOT
+}
+
+first=1
+for v in $versions; do
+	if [ $first = 1 ]; then
+		entry "$v" t14s-ir-latest ""
+		first=0
+		[ "$(echo "$versions" | wc -w)" -gt 1 ] && echo "submenu 'Ubuntu (camera IR) - other kernels' --id t14s-ir-others {"
+	else
+		entry "$v" "t14s-ir-$v" "	"
+	fi
+done
+[ "$(echo "$versions" | wc -w)" -gt 1 ] && echo "}"
+exit 0

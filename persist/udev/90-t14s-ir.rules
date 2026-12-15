@@ -1,0 +1,3 @@
+# ThinkPad T14s Gen 6 IR camera (VD55G0 via camss csid1/vfe1_rdi0):
+# stable name for Howdy and media pipeline setup when the video node appears.
+SUBSYSTEM=="video4linux", KERNEL=="video*", ATTR{name}=="msm_vfe1_video0", SYMLINK+="ir-camera", RUN+="/usr/local/lib/t14s-ir/t14s-ir-pipeline"

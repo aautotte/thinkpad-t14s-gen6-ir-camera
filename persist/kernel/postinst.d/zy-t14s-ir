@@ -1,0 +1,9 @@
+#!/bin/sh
+# Build the T14s IR boot set for a newly installed kernel (before zz-update-grub).
+# Never fails the kernel installation: problems go to /var/log/t14s-ir.log.
+version="$1"
+[ -n "$version" ] || exit 0
+[ -x /usr/local/lib/t14s-ir/t14s-ir-kernel ] || exit 0
+/usr/local/lib/t14s-ir/t14s-ir-kernel "$version" ||
+	echo "t14s-ir: IR boot set NOT built for $version, see /var/log/t14s-ir.log" >&2
+exit 0

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Remove the T14s IR boot set of a removed kernel (before zz-update-grub).
+version="$1"
+case "$version" in ''|*/*|.*) exit 0 ;; esac
+[ -d "/boot/t14s-ir/$version" ] && rm -rf "/boot/t14s-ir/$version"
+exit 0

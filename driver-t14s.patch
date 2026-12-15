@@ -1,0 +1,318 @@
+--- driver/vd55g0.c.orig	2026-12-13 23:17:20.789703876 -0500
++++ driver/vd55g0.c	2026-12-14 21:32:28.904103144 -0500
+@@ -12,6 +12,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/iopoll.h>
++#include <linux/leds.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+@@ -276,6 +277,8 @@
+ 
+ struct vd55g0_dev {
+ 	struct i2c_client *i2c_client;
++	/* T14s: LED trigger "vd55g0-stream", on while streaming (IR emitter) */
++	struct led_trigger *ir_trig;
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+ 	struct regulator_bulk_data supplies[ARRAY_SIZE(vd55g0_supply_name)];
+@@ -765,13 +768,74 @@
+ 	return 0;
+ }
+ 
++/*
++ * T14s local change: IR illuminator duty-cycle limit, ported from the
++ * upstream "st-vd55g: Add generic driver and VD55G0 support" series
++ * (Peter Marshall): with strobe enabled, max coarse exposure is halved so
++ * the illuminator stays on at most ~50% of the frame time (overcurrent
++ * protection). The cap is written to EXPOSURE_MAX_COARSE so it also bounds
++ * the sensor's internal auto-exposure, not only the manual control.
++ */
++#define VD55G0_REG_EXPOSURE_MAX_COARSE			VD55G0_REG_16BIT(0x096c)
++
++static unsigned int vd55g0_expo_max(struct vd55g0_dev *sensor)
++{
++	unsigned int expo_max = sensor->frame_length - VD55G0_EXPO_MAX_TERM;
++
++	if (sensor->flash_en)
++		expo_max /= 2;
++
++	return expo_max;
++}
++
++static int vd55g0_apply_expo_max(struct vd55g0_dev *sensor)
++{
++	return vd55g0_write_reg(sensor, VD55G0_REG_EXPOSURE_MAX_COARSE,
++				vd55g0_expo_max(sensor), NULL);
++}
++
++/* Must be called with the control handler lock held */
++static void vd55g0_refresh_expo_range(struct vd55g0_dev *sensor)
++{
++	unsigned int expo_max = vd55g0_expo_max(sensor);
++
++	if (!sensor->expo_ctrl)
++		return;
++	/* clamps the current value (and re-applies it) if above the new max */
++	__v4l2_ctrl_modify_range(sensor->expo_ctrl, 0, expo_max, 1,
++				 min_t(unsigned int, VD55G0_EXPO_DEF, expo_max));
++}
++
+ static int vd55g0_update_flash(struct vd55g0_dev *sensor, int flash_en)
+ {
+-	sensor->flash_en = flash_en;
+-	if (sensor->streaming)
++	int ret;
++
++	if (!sensor->streaming) {
++		sensor->flash_en = flash_en;
++		vd55g0_refresh_expo_range(sensor);
++		return 0;
++	}
++
++	if (flash_en) {
++		/* lower the exposure cap first, then enable strobe */
++		sensor->flash_en = true;
++		vd55g0_refresh_expo_range(sensor);
++		ret = vd55g0_apply_expo_max(sensor);
++		if (ret) {
++			sensor->flash_en = false;
++			vd55g0_refresh_expo_range(sensor);
++			return ret;
++		}
+ 		return vd55g0_apply_flash(sensor);
++	}
+ 
+-	return 0;
++	/* disable strobe first, then raise the exposure cap */
++	sensor->flash_en = false;
++	ret = vd55g0_apply_flash(sensor);
++	if (ret)
++		return ret;
++	vd55g0_refresh_expo_range(sensor);
++	return vd55g0_apply_expo_max(sensor);
+ }
+ 
+ static void vd55g0_apply_reset(struct vd55g0_dev *sensor)
+@@ -967,6 +1031,11 @@
+ 	/* pm_runtime_get_sync() can return 1 as a valid return code */
+ 	ret = 0;
+ 
++	/* T14s: exposure cap must be in place before strobe GPIOs are enabled */
++	ret = vd55g0_apply_expo_max(sensor);
++	if (ret)
++		goto err_rpm_put;
++
+ 	ret = vd55g0_set_gpios(sensor);
+ 	if (ret)
+ 		goto err_rpm_put;
+@@ -1243,6 +1312,15 @@
+ 
+ 	mutex_unlock(&sensor->lock);
+ 
++	/*
++	 * T14s: IR emitter follows the stream. Always switch it off on a
++	 * stop request, even if stopping the sensor failed.
++	 */
++	if (!enable)
++		led_trigger_event(sensor->ir_trig, LED_OFF);
++	else if (!ret)
++		led_trigger_event(sensor->ir_trig, LED_FULL);
++
+ 	if (!ret) {
+ 		/* These settings cannot change during streaming */
+ 		v4l2_ctrl_grab(sensor->vflip_ctrl, enable);
+@@ -1353,7 +1431,7 @@
+ 	struct vd55g0_dev *sensor = to_vd55g0_dev(sd);
+ 	const struct vd55g0_mode_info *new_mode;
+ 	struct v4l2_mbus_framefmt *fmt;
+-	unsigned int expo_max, hblank;
++	unsigned int hblank;
+ 	int ret;
+ 
+ 	mutex_lock(&sensor->lock);
+@@ -1393,10 +1471,8 @@
+ 					 0xffff - new_mode->crop.height,
+ 					 1, sensor->vblank);
+ 		__v4l2_ctrl_s_ctrl(sensor->vblank_ctrl, sensor->vblank);
+-		/* Max exposure changes with vblank */
+-		expo_max = sensor->frame_length - VD55G0_EXPO_MAX_TERM;
+-		__v4l2_ctrl_modify_range(sensor->expo_ctrl, 0, expo_max, 1,
+-					 VD55G0_EXPO_DEF);
++		/* Max exposure changes with vblank (and flash duty limit) */
++		vd55g0_refresh_expo_range(sensor);
+ 		/* Update hblank according to new width */
+ 		hblank = sensor->line_length - sensor->current_mode->width;
+ 		__v4l2_ctrl_modify_range(sensor->hblank_ctrl, hblank, hblank, 1,
+@@ -1519,7 +1595,6 @@
+ {
+ 	struct v4l2_subdev *sd = ctrl_to_sd(ctrl);
+ 	struct vd55g0_dev *sensor = to_vd55g0_dev(sd);
+-	unsigned int expo_max;
+ 	int ret;
+ 
+ 	switch (ctrl->id) {
+@@ -1560,10 +1635,10 @@
+ 		break;
+ 	case V4L2_CID_VBLANK:
+ 		ret = vd55g0_update_vblank(sensor, ctrl->val);
+-		/* Max exposure changes with vblank */
+-		expo_max = sensor->frame_length - VD55G0_EXPO_MAX_TERM;
+-		__v4l2_ctrl_modify_range(sensor->expo_ctrl, 0, expo_max, 1,
+-					 VD55G0_EXPO_DEF);
++		/* Max exposure changes with vblank (and flash duty limit) */
++		vd55g0_refresh_expo_range(sensor);
++		if (!ret && sensor->streaming)
++			ret = vd55g0_apply_expo_max(sensor);
+ 		break;
+ 	case V4L2_CID_HBLANK:
+ 		/* Read only control, can only be activated by V4L2 framework */
+@@ -1694,7 +1769,7 @@
+ 						  NULL);
+ 	sensor->expo_ctrl =
+ 		v4l2_ctrl_new_std(hdl, ops, V4L2_CID_EXPOSURE, 0,
+-				  sensor->frame_length - VD55G0_EXPO_MAX_TERM,
++				  vd55g0_expo_max(sensor),
+ 				  1, sensor->manual_expo);
+ 
+ 	if (hdl->error) {
+@@ -1747,6 +1822,64 @@
+ 	return 0;
+ }
+ 
++/*
++ * T14s local change: sequenced supplies, matching the Windows ACPI power
++ * resource (AeoB CAMI_RES_QRD):
++ *   on : VDDIO (1.8V) -> VCORE -> 1 ms -> VANA (2.8V) -> MCLK -> release reset
++ *   off: assert reset -> 1 ms -> MCLK off -> VANA -> 1 ms -> VCORE -> VDDIO
++ * Indexes follow vd55g0_supply_name[] = { "VCORE", "VDDIO", "VANA" }.
++ */
++#define VD55G0_SUPPLY_VCORE	0
++#define VD55G0_SUPPLY_VDDIO	1
++#define VD55G0_SUPPLY_VANA	2
++
++static int vd55g0_supplies_on(struct vd55g0_dev *sensor)
++{
++	struct regulator_bulk_data *s = sensor->supplies;
++	int ret;
++
++	ret = regulator_enable(s[VD55G0_SUPPLY_VDDIO].consumer);
++	if (ret)
++		return ret;
++
++	ret = regulator_enable(s[VD55G0_SUPPLY_VCORE].consumer);
++	if (ret)
++		goto off_vddio;
++
++	usleep_range(1000, 2000);
++
++	ret = regulator_enable(s[VD55G0_SUPPLY_VANA].consumer);
++	if (ret)
++		goto off_vcore;
++
++	return 0;
++
++off_vcore:
++	regulator_disable(s[VD55G0_SUPPLY_VCORE].consumer);
++off_vddio:
++	regulator_disable(s[VD55G0_SUPPLY_VDDIO].consumer);
++	return ret;
++}
++
++static void vd55g0_supplies_off(struct vd55g0_dev *sensor)
++{
++	struct regulator_bulk_data *s = sensor->supplies;
++
++	regulator_disable(s[VD55G0_SUPPLY_VANA].consumer);
++	usleep_range(1000, 2000);
++	regulator_disable(s[VD55G0_SUPPLY_VCORE].consumer);
++	regulator_disable(s[VD55G0_SUPPLY_VDDIO].consumer);
++}
++
++/* Assert reset before removing clock and supplies (no back-powering via reset pin) */
++static void vd55g0_assert_reset(struct vd55g0_dev *sensor)
++{
++	if (!sensor->reset_gpio)
++		return;
++	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++	usleep_range(1000, 2000);
++}
++
+ /* Power/clock management functions */
+ static int vd55g0_power_on(struct device *dev)
+ {
+@@ -1755,8 +1888,11 @@
+ 	struct vd55g0_dev *sensor = to_vd55g0_dev(sd);
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(vd55g0_supply_name),
+-				    sensor->supplies);
++	/* Make sure the sensor is held in reset while supplies ramp up */
++	if (sensor->reset_gpio)
++		gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++
++	ret = vd55g0_supplies_on(sensor);
+ 	if (ret) {
+ 		dev_err(&client->dev, "failed to enable regulators %d", ret);
+ 		return ret;
+@@ -1805,10 +1941,10 @@
+ 	return 0;
+ 
+ disable_clock:
++	vd55g0_assert_reset(sensor);
+ 	clk_disable_unprepare(sensor->xclk);
+ disable_bulk:
+-	regulator_bulk_disable(ARRAY_SIZE(vd55g0_supply_name),
+-			       sensor->supplies);
++	vd55g0_supplies_off(sensor);
+ 
+ 	return ret;
+ }
+@@ -1819,9 +1955,9 @@
+ 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+ 	struct vd55g0_dev *sensor = to_vd55g0_dev(sd);
+ 
++	vd55g0_assert_reset(sensor);
+ 	clk_disable_unprepare(sensor->xclk);
+-	regulator_bulk_disable(ARRAY_SIZE(vd55g0_supply_name),
+-			       sensor->supplies);
++	vd55g0_supplies_off(sensor);
+ 	return 0;
+ }
+ 
+@@ -1958,6 +2094,11 @@
+ 
+ 	sensor->reset_gpio = devm_gpiod_get_optional(dev, "reset",
+ 						     GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->reset_gpio)) {
++		fwnode_handle_put(handle);
++		return dev_err_probe(dev, PTR_ERR(sensor->reset_gpio),
++				     "failed to get reset gpio\n");
++	}
+ 
+ 	ret = vd55g0_parse_dt_gpios(sensor);
+ 	if (ret) {
+@@ -2033,9 +2174,13 @@
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_idle(dev);
+ 
++	/* T14s: NULL on failure, led_trigger_event() then does nothing */
++	led_trigger_register_simple("vd55g0-stream", &sensor->ir_trig);
++
+ 	ret = v4l2_async_register_subdev(&sensor->sd);
+ 	if (ret) {
+ 		dev_err(&client->dev, "async subdev register failed %d", ret);
++		led_trigger_unregister_simple(sensor->ir_trig);
+ 		goto error_pm_runtime;
+ 	}
+ 
+@@ -2069,6 +2214,8 @@
+ 	struct vd55g0_dev *sensor = to_vd55g0_dev(sd);
+ 
+ 	v4l2_async_unregister_subdev(&sensor->sd);
++	led_trigger_event(sensor->ir_trig, LED_OFF);
++	led_trigger_unregister_simple(sensor->ir_trig);
+ 	mutex_destroy(&sensor->lock);
+ 	media_entity_cleanup(&sensor->sd.entity);
+ 

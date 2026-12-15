@@ -1,0 +1,19 @@
+# t14s-flash-ch1: max_brightness=255
+# t14s-flash-ch2: max_brightness=255
+# t14s-flash-ch3: max_brightness=255
+# t14s-flash-ch4: max_brightness=255
+== baseline (all off)
+frame 8: min=0 max=32 mean=16.0
+frame 9: min=0 max=34 mean=16.0
+== ch1 brightness=255
+frame 8: min=12 max=255 mean=112.0
+frame 9: min=7 max=255 mean=111.4
+== ch2 brightness=255
+frame 8: min=0 max=32 mean=15.9
+frame 9: min=0 max=33 mean=15.8
+== ch3 brightness=255
+frame 8: min=0 max=31 mean=15.8
+frame 9: min=0 max=33 mean=15.8
+== ch4 brightness=255
+frame 8: min=7 max=255 mean=112.8
+frame 9: min=10 max=255 mean=111.9

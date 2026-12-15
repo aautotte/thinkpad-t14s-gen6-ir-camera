@@ -1,0 +1,52 @@
+#!/bin/bash
+# Prepare the T14s IR boot set for one kernel version:
+#   <dest>/<ver>/vmlinuz.linux  inner kernel extracted from /boot/vmlinuz-<ver>
+#   <dest>/<ver>/t14s-ir.dtb    stock packaged DTB + t14s-ir.dtbo overlay
+# Nothing is installed unless every check passes. Never modifies stock files.
+# usage: t14s-ir-kernel <ver> [--dest DIR] [--log FILE] [--lib DIR]
+set -uo pipefail
+VER=${1:?kernel version}; shift
+DEST=/boot/t14s-ir LOG=/var/log/t14s-ir.log LIB=/usr/local/lib/t14s-ir
+while (($#)); do
+	case $1 in
+	--dest) DEST=$2; shift 2 ;; --log) LOG=$2; shift 2 ;; --lib) LIB=$2; shift 2 ;;
+	*) echo "unknown option $1" >&2; exit 2 ;;
+	esac
+done
+log() { echo "$(date -Is) t14s-ir-kernel $VER: $*" | tee -a "$LOG" >&2; }
+fail() { log "FAILED: $*"; rm -rf "$TMP"; exit 1; }
+
+[[ $VER =~ ^[0-9][A-Za-z0-9.+_-]*$ ]] || { echo "bad version '$VER'" >&2; exit 2; }
+IMG=/boot/vmlinuz-$VER
+BASE=/usr/lib/firmware/$VER/device-tree/qcom/x1e78100-lenovo-thinkpad-t14s.dtb
+[[ -f $BASE ]] || BASE=/boot/dtbs/$VER/qcom/x1e78100-lenovo-thinkpad-t14s.dtb
+DTBO=$LIB/t14s-ir.dtbo
+TMP=$(mktemp -d)
+
+[[ -r $IMG ]] || fail "$IMG not readable"
+[[ -f $BASE ]] || fail "stock T14s DTB not found for $VER"
+[[ -f $DTBO ]] || fail "$DTBO missing"
+
+python3 -I "$LIB/extract-linux.py" "$IMG" "$TMP/vmlinuz.linux" >>"$LOG" 2>&1 \
+	|| fail "kernel extraction"
+fdtoverlay -i "$BASE" -o "$TMP/t14s-ir.dtb" "$DTBO" >>"$LOG" 2>&1 \
+	|| fail "fdtoverlay (DT binding changed in this kernel?)"
+
+# sanity checks on the result
+CAM=/soc@0/cci@ac15000/i2c-bus@0/camera@10
+[[ $(fdtget "$TMP/t14s-ir.dtb" $CAM compatible 2>/dev/null) == st,vd55g0 ]] \
+	|| fail "camera@10 (st,vd55g0) missing in result"
+[[ $(fdtget "$TMP/t14s-ir.dtb" /soc@0/cci@ac15000 status 2>/dev/null) == okay ]] \
+	|| fail "cci0 not enabled in result"
+FL=$(fdtget -t s "$TMP/t14s-ir.dtb" /__symbols__ pm8550_flash 2>/dev/null) \
+	|| fail "pm8550_flash label missing"
+[[ $(fdtget "$TMP/t14s-ir.dtb" "$FL" status) == okay ]] || fail "flash LED controller not enabled"
+[[ $(fdtget "$TMP/t14s-ir.dtb" "$FL/led-0" led-max-microamp) == 80000 ]] \
+	|| fail "emitter current cap is not 80000 uA"
+
+mkdir -p "$DEST" || fail "cannot create $DEST"
+rm -rf "$DEST/.$VER.new"
+mv "$TMP" "$DEST/.$VER.new" && chmod 755 "$DEST/.$VER.new" \
+	&& rm -rf "$DEST/$VER" && mv "$DEST/.$VER.new" "$DEST/$VER" \
+	|| fail "install into $DEST"
+log "OK -> $DEST/$VER ($(sha256sum "$DEST/$VER/t14s-ir.dtb" | cut -c1-16))"
